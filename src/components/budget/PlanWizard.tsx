@@ -1,6 +1,6 @@
 // Préparer le mois : 4 écrans simples (recettes, fixes, budgets, récap). Le solde est porté par les comptes.
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronLeft, Lock, LockOpen, Plus, Sparkles, X } from 'lucide-react';
+import { Check, ChevronLeft, Lock, LockOpen, Plus, Save, Sparkles, X } from 'lucide-react';
 import { buildLedger, KIND_LABEL, mainChecking, selectAccounts } from '@/budget/accounts';
 import { addMonths, format, parseISO } from 'date-fns';
 import { fr } from 'date-fns/locale';
@@ -26,6 +26,23 @@ const num = (s: string) => parseAmount(s) ?? 0;
 const e0 = (n: number) => `${Math.round(n).toLocaleString('fr-FR')} €`;
 const toLine = (l: PlanLine, on = true): Line => ({ ...l, on, amountText: txt(l.amount) });
 
+// Brouillon gardé sur l'appareil : fermer la feuille (même sans faire exprès) ne perd rien.
+// Effacé à la validation du plan ou avec « Repartir de zéro ».
+const draftKey = (month: string) => `planneros:budget:planDraft:${month}`;
+function loadDraft(month: string): { d: Draft; step: number } | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(draftKey(month)) ?? 'null') as { d?: Draft; step?: number } | null;
+    if (raw?.d && Array.isArray(raw.d.incomes) && Array.isArray(raw.d.fixed)) return { d: raw.d, step: Math.min(Math.max(Number(raw.step) || 0, 0), STEPS.length - 1) };
+  } catch { /* brouillon abîmé : on repart du plan */ }
+  return null;
+}
+const saveDraft = (month: string, d: Draft, step: number) => {
+  try { localStorage.setItem(draftKey(month), JSON.stringify({ d, step, savedAt: Date.now() })); } catch { /* stockage plein ou indisponible */ }
+};
+const clearDraft = (month: string) => {
+  try { localStorage.removeItem(draftKey(month)); } catch { /* indisponible */ }
+};
+
 export function PlanWizard({ month, open, onClose, initialStep = 0 }: { month: string; open: boolean; onClose: () => void; initialStep?: number }) {
   const accent = useAppStore(s => s.settings.accentColor);
   const { items, savePlan, saveAccounts } = useBudgetStore(useShallow(s => ({ items: s.items, savePlan: s.savePlan, saveAccounts: s.saveAccounts })));
@@ -49,10 +66,19 @@ export function PlanWizard({ month, open, onClose, initialStep = 0 }: { month: s
   const main = useMemo(() => mainChecking(accounts), [accounts]);
   const ledger = useMemo(() => buildLedger(selectAccounts(items), movements, toLocalDateStr()), [items, movements]);
   const [d, setD] = useState<Draft | null>(null);
-  // Ouverture : on repart du plan de ce mois, sinon du dernier plan, sinon du mois dernier
+  const [restored, setRestored] = useState(false);
+  // Vrai dès que la saisie change : on n'enregistre un brouillon qu'après une vraie modification
+  const [dirty, setDirty] = useState(false);
+  // Retour visuel du bouton « Sauvegarder »
+  const [savedFlash, setSavedFlash] = useState(false);
   useEffect(() => {
-    if (!open) return;
-    setStep(initialStep);
+    if (!savedFlash) return;
+    const t = setTimeout(() => setSavedFlash(false), 1800);
+    return () => clearTimeout(t);
+  }, [savedFlash]);
+  // Ouverture : on reprend le brouillon en cours s'il y en a un, sinon le plan de ce mois,
+  // sinon le dernier plan, sinon le mois dernier
+  const buildFresh = (): Draft => {
     const current = selectPlan(items, month);
     const prev = selectPreviousPlan(items, month);
     const base = current ?? prev;
@@ -66,17 +92,37 @@ export function PlanWizard({ month, open, onClose, initialStep = 0 }: { month: s
     const incomes: Line[] = base
       ? base.incomes.filter(alive).map(l => toLine({ ...l, id: current ? l.id : generateId() }))
       : categories.filter(c => c.kind === 'income' && last.byCat[c.id]).map(c => toLine({ id: generateId(), categoryId: c.id, amount: Math.round(last.byCat[c.id]) }));
-    setD({
+    return {
       // Début du budget : celui déjà choisi pour ce mois, sinon le 1er
       start: current?.startDate?.startsWith(month) ? current.startDate : `${month}-01`,
       incomes, fixed,
       budgets: Object.fromEntries(Object.entries(base?.budgets ?? {}).map(([k, v]) => [k, txt(v)])),
       strict: base?.strict ?? [],
-    });
+    };
+  };
+  useEffect(() => {
+    if (!open) return;
+    const saved = loadDraft(month);
+    if (saved) {
+      setD(saved.d);
+      // Ouverture sur une étape précise (raccourci) : elle gagne ; sinon on revient là où on en était
+      setStep(initialStep || saved.step);
+      setRestored(true);
+      setDirty(true);
+    } else {
+      setD(buildFresh());
+      setStep(initialStep);
+      setRestored(false);
+      setDirty(false);
+    }
   }, [open, month]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Enregistre le brouillon à chaque modification (et à chaque changement d'étape)
+  useEffect(() => {
+    if (open && d && dirty) saveDraft(month, d, step);
+  }, [open, month, d, step, dirty]);
 
   if (!d) return null;
-  const set = (p: Partial<Draft>) => setD({ ...d, ...p });
+  const set = (p: Partial<Draft>) => { setD({ ...d, ...p }); setDirty(true); };
   const dim = new Date(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0).getDate();
   const startDay = Number(d.start.slice(8, 10));
   const periodDays = dim - startDay + 1;
@@ -110,7 +156,27 @@ export function PlanWizard({ month, open, onClose, initialStep = 0 }: { month: s
     };
     vibrateSuccess();
     savePlan(plan);
+    clearDraft(month);
+    setRestored(false);
+    setDirty(false);
     onClose();
+  };
+
+  // Bouton « Sauvegarder » : enregistre tout de suite le brouillon (il est aussi enregistré à chaque modification)
+  const saveNow = () => {
+    saveDraft(month, d, step);
+    setDirty(true);
+    vibrateSuccess();
+    setSavedFlash(true);
+  };
+
+  const restart = () => {
+    vibrateLight();
+    clearDraft(month);
+    setD(buildFresh());
+    setStep(0);
+    setRestored(false);
+    setDirty(false);
   };
 
   const header = (
@@ -120,6 +186,12 @@ export function PlanWizard({ month, open, onClose, initialStep = 0 }: { month: s
       </div>
       <p className="text-[13px] font-semibold first-letter:uppercase" style={{ color: accent }}>{format(parseISO(`${month}-01`), 'MMMM yyyy', { locale: fr })} · {step + 1}/{STEPS.length}</p>
       <h2 className="text-[22px] font-bold" style={{ color: 'var(--text-primary)' }}>{STEPS[step]}</h2>
+      {restored && (
+        <p className="mt-1 flex items-center gap-2 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+          Brouillon repris là où tu en étais.
+          <button type="button" onClick={restart} className="font-semibold" style={{ color: accent }}>Repartir de zéro</button>
+        </p>
+      )}
     </div>
   );
 
@@ -255,6 +327,11 @@ export function PlanWizard({ month, open, onClose, initialStep = 0 }: { month: s
             <ChevronLeft size={22} />
           </button>
         )}
+        <button type="button" onClick={saveNow} className="flex items-center justify-center gap-1.5 rounded-2xl px-4 text-[15px] font-semibold"
+          style={{ backgroundColor: savedFlash ? '#30D1581F' : 'var(--bg-secondary)', color: savedFlash ? '#30D158' : 'var(--text-primary)' }}
+          aria-label="Sauvegarder le brouillon">
+          {savedFlash ? <><Check size={18} strokeWidth={3} /> Sauvé</> : <><Save size={18} /> Sauvegarder</>}
+        </button>
         <button type="button" disabled={!canNext} onClick={() => { vibrateLight(); if (step < STEPS.length - 1) setStep(step + 1); else finish(); }}
           className="flex flex-1 items-center justify-center gap-2 rounded-2xl py-3.5 text-[16px] font-bold text-white disabled:opacity-40" style={{ backgroundColor: accent }}>
           {step < STEPS.length - 1 ? 'Suivant' : <><Check size={20} strokeWidth={3} /> Valider le plan</>}
